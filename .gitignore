@@ -1,0 +1,4 @@
+/build/
+/dist/
+/demo/addons/gpu_capture/bin/
+*.log
