@@ -10,7 +10,7 @@
 #
 # Dependencies are fetched at pinned commits unless *_DIR points at a local checkout.
 cmake_minimum_required(VERSION 3.20)
-project(godot_gpu_capture VERSION 1.0.0 LANGUAGES CXX)
+project(godot_gpu_capture VERSION 1.1.0 LANGUAGES CXX)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "GPU Capture builds for Windows x64 only")
@@ -87,7 +87,8 @@ add_custom_target(stage_addon ALL
 
 install(DIRECTORY ${ADDON_DIR} DESTINATION addons
         PATTERN "~*" EXCLUDE PATTERN "*.import" EXCLUDE)
-install(FILES LICENSE THIRD_PARTY_NOTICES.md DESTINATION addons/gpu_capture)
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/VERSION "${PROJECT_VERSION}\n")
+install(FILES LICENSE THIRD_PARTY_NOTICES.md ${CMAKE_CURRENT_BINARY_DIR}/VERSION DESTINATION addons/gpu_capture)
 
 # ---- test app (not shipped) --------------------------------------------------
 add_executable(gpu_capture_test_app WIN32 tools/test_app/test_app.cpp)

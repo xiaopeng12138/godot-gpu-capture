@@ -49,15 +49,26 @@ const HOOK_FILE := "gpu_capture_hook.windows.x86_64.dll"
 ## Start capturing as soon as the node is ready and keep looking for the target.
 ## When off, call [method start].
 @export var autostart := true
-## Node that shows the capture. MeshInstance3D / GeometryInstance3D get an unshaded material
-## (or [member shader_parameter] on an existing ShaderMaterial); nodes with a
-## [code]texture[/code] property (Sprite2D, Sprite3D, TextureRect, ...) get the texture.
+## Node that shows the capture. MeshInstance3D / GeometryInstance3D: the texture goes into the
+## material it already uses (override, or surface 0), or a new unshaded material if it has
+## none. Nodes with a [code]texture[/code] property (Sprite2D, Sprite3D, TextureRect, ...) get
+## the texture.
 @export var apply_to: Node:
 	set(v):
 		apply_to = v
 		if is_inside_tree() and not Engine.is_editor_hint():
 			_apply_texture()
-## ShaderMaterial parameter that receives the texture when [member apply_to] uses one.
+## Material that shows the capture, used in place of [member apply_to]. Handy when several
+## meshes share one material.
+@export var apply_to_material: Material:
+	set(v):
+		apply_to_material = v
+		if is_inside_tree() and not Engine.is_editor_hint():
+			_apply_texture()
+## StandardMaterial3D / ORMMaterial3D property that receives the texture, e.g.
+## [code]albedo_texture[/code] or [code]emission_texture[/code] for a glowing screen.
+@export var material_property := &"albedo_texture"
+## ShaderMaterial parameter that receives the texture.
 @export var shader_parameter := &"capture_texture"
 ## Redraw the window only when a new frame was captured (desktop only, ignored in XR).
 ## Cuts Godot's GPU use to almost nothing for scenes that only show the capture.
@@ -279,16 +290,20 @@ func _hook_path() -> String:
 
 
 func _apply_texture() -> void:
-	if apply_to == null or receiver == null:
+	if receiver == null:
 		return
 	var tex := receiver.texture
+	if apply_to_material:
+		_set_material_texture(apply_to_material, tex)
+	if apply_to == null:
+		return
 	if apply_to is GeometryInstance3D:
 		var gi := apply_to as GeometryInstance3D
 		var mat := gi.material_override
-		if mat is ShaderMaterial:
-			(mat as ShaderMaterial).set_shader_parameter(shader_parameter, tex)
-		elif mat is BaseMaterial3D:
-			(mat as BaseMaterial3D).albedo_texture = tex
+		if mat == null and gi is MeshInstance3D and (gi as MeshInstance3D).mesh:
+			mat = (gi as MeshInstance3D).get_active_material(0)
+		if mat is ShaderMaterial or mat is BaseMaterial3D:
+			_set_material_texture(mat, tex)
 		else:
 			var m := StandardMaterial3D.new()
 			m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
@@ -300,6 +315,17 @@ func _apply_texture() -> void:
 		((apply_to as CanvasItem).material as ShaderMaterial).set_shader_parameter(shader_parameter, tex)
 	else:
 		push_warning("ProcessCapture: don't know how to show the capture on %s" % apply_to)
+
+
+func _set_material_texture(mat: Material, tex: Texture2D) -> void:
+	if mat is ShaderMaterial:
+		(mat as ShaderMaterial).set_shader_parameter(shader_parameter, tex)
+	elif mat is BaseMaterial3D:
+		if material_property == &"emission_texture":
+			(mat as BaseMaterial3D).emission_enabled = true
+		mat.set(material_property, tex)
+	else:
+		push_warning("ProcessCapture: can't put the capture into %s" % mat)
 
 
 func _exit_tree() -> void:

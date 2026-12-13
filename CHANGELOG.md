@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.0
+
+- `ProcessCapture.apply_to_material`: put the capture straight into a material, for example one shared by several screens.
+- `ProcessCapture.material_property`: choose which StandardMaterial3D texture gets the capture (`albedo_texture`, `emission_texture`, ...).
+- `apply_to` on a MeshInstance3D now uses the material the mesh already has (surface 0) before creating a new one.
+- The packaged addon contains a `VERSION` file.
+
 ## 1.0.0
 
 First release.

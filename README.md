@@ -45,7 +45,9 @@ capture.frame_size_changed.connect(func(size): print("capturing at ", size))
 | `target_mode` | `EXECUTABLE_NAME` | How `target` is matched: executable name, part of a window title, or process id. |
 | `target` | `""` | The application to capture. |
 | `autostart` | `true` | Start looking for the target right away. When off, call `start()`. |
-| `apply_to` | `null` | Node that shows the capture. Meshes get an unshaded material, or `shader_parameter` on an existing `ShaderMaterial`. Nodes with a `texture` property get the texture. |
+| `apply_to` | `null` | Node that shows the capture. Meshes get the texture in the material they already use (or a new unshaded one if they have none). Nodes with a `texture` property get the texture. |
+| `apply_to_material` | `null` | Material that shows the capture, used in place of `apply_to`. Handy when several meshes share one material. |
+| `material_property` | `albedo_texture` | Which StandardMaterial3D texture gets the capture, for example `emission_texture` for a glowing screen. |
 | `draw_only_on_new_frames` | `false` | Desktop only: redraw the window only when a new frame arrives. Cuts Godot's GPU use to almost nothing when the scene just shows the capture. Ignored in XR. |
 | `inject_delay` | `2 s` | Wait until the target has run this long before hooking it. |
 | `target_fps_limit` | `0` | Cap the target's frame rate while it is captured. Useful for games that run uncapped at hundreds of fps nobody sees. Lifted when the hook is removed. |
