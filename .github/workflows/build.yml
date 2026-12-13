@@ -39,7 +39,7 @@ jobs:
         run: |
           $zip = Get-ChildItem dist/*.zip | Select-Object -First 1
           $want = "godot-gpu-capture-$('${{ github.ref_name }}'.TrimStart('v')).zip"
-          if ($zip.Name -ne $want) { throw "Packaged $($zip.Name), but the tag wants $want: update project(VERSION) in CMakeLists.txt" }
+          if ($zip.Name -ne $want) { throw "Packaged $($zip.Name), but the tag wants ${want}: update project(VERSION) in CMakeLists.txt" }
 
       - uses: actions/upload-artifact@v4
         with:
