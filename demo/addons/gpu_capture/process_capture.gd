@@ -108,9 +108,15 @@ var pid := 0
 ## Human-readable state, for a HUD or the log.
 var status := "idle"
 
+## A target that could not be hooked is tried again this often, this many times.
+const HOOK_RETRY_MSEC := 3000
+const MAX_HOOK_ATTEMPTS := 5
+
 var _running := false
 var _hooked_by_us := false
 var _failed_pid := 0
+var _failed_attempts := 0
+var _retry_at_msec := 0
 var _poll := 0.0
 var _last_frames := 0
 var _size := Vector2i.ZERO
@@ -217,7 +223,7 @@ func _update_target() -> void:
 	if found == pid and (_hooked_by_us or receiver.is_connected_to_sender()):
 		status = receiver.get_status()
 		return
-	if found == _failed_pid:
+	if found == _failed_pid and (_failed_attempts >= MAX_HOOK_ATTEMPTS or Time.get_ticks_msec() < _retry_at_msec):
 		return
 
 	var hook := _hook_path()
@@ -235,7 +241,11 @@ func _update_target() -> void:
 	if GpuCaptureInjector.inject(found, hook, stream, log_file, transport, target_fps_limit):
 		_attach(found, stream, true)
 	else:
-		_failed_pid = found
+		if found != _failed_pid:
+			_failed_pid = found
+			_failed_attempts = 0
+		_failed_attempts += 1
+		_retry_at_msec = Time.get_ticks_msec() + HOOK_RETRY_MSEC
 		status = "could not hook pid %d: %s" % [found, GpuCaptureInjector.get_last_error()]
 		push_warning("ProcessCapture: " + status)
 
@@ -274,6 +284,7 @@ func _describe_target() -> String:
 
 func _reset_target() -> void:
 	_failed_pid = 0
+	_failed_attempts = 0
 	_poll = 0.0
 	if is_inside_tree() and pid != 0:
 		remove_hook()

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.1
+
+- Fix a capture that stayed blank when the target was hooked while it was still loading: the hook was loaded, but reported as failed.
+- `ProcessCapture` tries again (up to 5 times) when hooking fails, instead of giving up until the target restarts.
+
 ## 1.1.0
 
 - `ProcessCapture.apply_to_material`: put the capture straight into a material, for example one shared by several screens.

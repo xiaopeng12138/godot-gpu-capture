@@ -35,7 +35,16 @@ String file_name_of(const String &path) {
 
 // Base address of a module in another process, or nullptr.
 HMODULE remote_module(DWORD pid, const String &module_name) {
-	HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+	// The snapshot fails while the target is loading or unloading modules (ERROR_BAD_LENGTH,
+	// ERROR_PARTIAL_COPY), which is common just after it started: try again for a moment.
+	HANDLE snap = INVALID_HANDLE_VALUE;
+	for (int tries = 0; tries < 10; tries++) {
+		snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+		if (snap != INVALID_HANDLE_VALUE) break;
+		DWORD e = GetLastError();
+		if (e != ERROR_BAD_LENGTH && e != ERROR_PARTIAL_COPY) break;
+		Sleep(5);
+	}
 	if (snap == INVALID_HANDLE_VALUE) return nullptr;
 	MODULEENTRY32W me = { sizeof(me) };
 	HMODULE found = nullptr;
@@ -220,8 +229,9 @@ bool GpuCaptureInjector::inject(int64_t p_pid, const String &p_dll_path, const S
 		} else if (code == 0) {
 			set_error("LoadLibraryW returned NULL in the target (missing dependency or blocked)");
 		} else {
-			ok = remote_module(pid, file_name_of(p_dll_path)) != nullptr;
-			if (!ok) set_error("LoadLibraryW succeeded but module not found afterwards");
+			// LoadLibraryW returned a module handle, so the hook is loaded. Listing the target's modules
+			// here as a second check can fail while it is still starting up.
+			ok = true;
 		}
 	}
 	if (remote_str) VirtualFreeEx(proc, remote_str, 0, MEM_RELEASE);
