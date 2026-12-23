@@ -150,17 +150,19 @@ func start() -> void:
 		OS.low_processor_usage_mode = true
 
 
-## Stop capturing and remove the hook from the target.
+## Stop capturing and stop the hook in the target.
 func stop() -> void:
 	_running = false
 	remove_hook()
+	pid = 0 # start() looks for the target again and wakes the hook up
 	receiver.active = false
 	if draw_only_on_new_frames:
 		RenderingServer.render_loop_enabled = _render_loop_was
 	status = "stopped"
 
 
-## Remove the hook from the target now. Returns false if it could not be unloaded.
+## Stop the hook in the target now and free everything it holds there. The DLL stays loaded, asleep,
+## until the target exits. Returns false if it did not stop.
 func remove_hook() -> bool:
 	if pid == 0 or not _hooked_by_us:
 		return true
@@ -169,7 +171,7 @@ func remove_hook() -> bool:
 		_hooked_by_us = false
 		capture_stopped.emit(pid)
 	else:
-		push_warning("ProcessCapture: removing the hook failed: " + GpuCaptureInjector.get_last_error())
+		push_warning("ProcessCapture: stopping the hook failed: " + GpuCaptureInjector.get_last_error())
 	return ok
 
 
@@ -228,18 +230,16 @@ func _update_target() -> void:
 
 	var hook := _hook_path()
 	var stream := sender_name if sender_name != "" else "GpuCapture_%d" % found
-	if GpuCaptureInjector.is_module_loaded(found, hook.get_file()):
-		# Still loaded from an earlier session: it keeps sending under its old settings.
-		_attach(found, stream, false)
-		return
+	var loaded := GpuCaptureInjector.is_module_loaded(found, hook.get_file())
 	var age := GpuCaptureInjector.get_process_age(found)
-	if age < inject_delay:
+	if not loaded and age < inject_delay:
 		status = "found %s (pid %d), hooking in %.0f s" % [_describe_target(), found, inject_delay - age]
 		return
 	var log_file := ProjectSettings.globalize_path(hook_log_path) if hook_log_path != "" else ""
 	var transport := 3 if also_publish_spout else 2
 	if GpuCaptureInjector.inject(found, hook, stream, log_file, transport, target_fps_limit):
-		_attach(found, stream, true)
+		# "already loaded": still sending for someone else, under its old settings.
+		_attach(found, stream, GpuCaptureInjector.get_last_error() != "already loaded")
 	else:
 		if found != _failed_pid:
 			_failed_pid = found

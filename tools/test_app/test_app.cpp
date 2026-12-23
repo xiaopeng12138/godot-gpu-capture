@@ -19,6 +19,11 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
 	bool vsync = wcsstr(cmd, L"--vsync") != nullptr;
+	// --overlay: act like another overlay in the process. It keeps the Present address it finds
+	// once a hook is installed and calls that from then on, also after the hook was removed.
+	using PresentFn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT);
+	bool overlay = wcsstr(cmd, L"--overlay") != nullptr;
+	PresentFn first_present = nullptr, kept_present = nullptr;
 	const UINT W = 1080, H = 1920;
 	WNDCLASSW wc = {};
 	wc.lpfnWndProc = wndproc;
@@ -160,7 +165,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
 				}
 			}
 		} else {
-			swap->Present(vsync ? 1 : 0, 0);
+			if (overlay && !kept_present) {
+				auto current = (PresentFn)(*reinterpret_cast<void ***>(swap))[8];
+				if (!first_present) first_present = current;
+				if (current != first_present) kept_present = current;
+			}
+			if (overlay) Sleep(8); // time spent outside Present, like a real game
+			if (kept_present) kept_present(swap, vsync ? 1 : 0, 0);
+			else swap->Present(vsync ? 1 : 0, 0);
 		}
 		frames++;
 		if (double(t.QuadPart - last_title.QuadPart) / f.QuadPart >= 1.0) {

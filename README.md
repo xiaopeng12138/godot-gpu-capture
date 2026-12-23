@@ -2,7 +2,7 @@
 
 Show another running Windows application inside your Godot game, for example a game on a screen in VR, a tool window on a 3D monitor, or an emulator on a cabinet. Frames go from the other application's GPU memory into a Godot texture, without passing through system memory.
 
-- **No changes to the other application.** GPU Capture loads a small hook into the running process when you start capturing, and removes it again when you stop. Nothing in its install folder changes.
+- **No changes to the other application.** GPU Capture loads a small hook into the running process when you start capturing, and switches it off again when you stop. Nothing in its install folder changes.
 - **Every Godot renderer.** Compatibility (OpenGL), Forward+ and Mobile on Direct3D 12 or Vulkan.
 - **Cheap.** About 40–110 µs of CPU per new frame on the Godot side. OpenGL shows the frame with no copy at all; Direct3D 12 and Vulkan make one GPU-to-GPU copy.
 - **One node.** Add `ProcessCapture`, set the executable name, point it at a mesh or sprite.
@@ -50,9 +50,9 @@ capture.frame_size_changed.connect(func(size): print("capturing at ", size))
 | `material_property` | `albedo_texture` | Which StandardMaterial3D texture gets the capture, for example `emission_texture` for a glowing screen. |
 | `draw_only_on_new_frames` | `false` | Desktop only: redraw the window only when a new frame arrives. Cuts Godot's GPU use to almost nothing when the scene just shows the capture. Ignored in XR. |
 | `inject_delay` | `2 s` | Wait until the target has run this long before hooking it. |
-| `target_fps_limit` | `0` | Cap the target's frame rate while it is captured. Useful for games that run uncapped at hundreds of fps nobody sees. Lifted when the hook is removed. |
+| `target_fps_limit` | `0` | Cap the target's frame rate while it is captured. Useful for games that run uncapped at hundreds of fps nobody sees. Lifted when the capture stops. |
 | `also_publish_spout` | `false` | Also publish the frames as a [Spout](https://spout.zeal.co/) sender for OBS, Resolume and other Spout apps. |
-| `remove_hook_on_exit` | `true` | Remove the hook when the node leaves the tree. |
+| `remove_hook_on_exit` | `true` | Stop the hook when the node leaves the tree. |
 | `hook_log_path` | `user://gpu_capture_hook.log` | Log written by the hook inside the target. |
 | `sender_name` | `""` | Advanced: receive a stream started by something else instead of hooking. |
 
@@ -79,7 +79,7 @@ Methods: `start()`, `stop()`, `remove_hook()`, `is_capturing()`, `get_frame_size
 | Forward+/Mobile on Direct3D 12 | `OpenSharedHandle` on Godot's device, fence wait on Godot's queue | 1, GPU to GPU |
 | Forward+/Mobile on Vulkan | `VK_KHR_external_memory_win32` image import, queue ownership transfer | 1, GPU to GPU |
 
-4. **Removing the hook.** Stopping calls an exported shutdown function in the target, which restores the original `Present`, then unloads the DLL.
+4. **Stopping.** Stopping calls an exported function in the target that releases every shared resource; after that the hook only passes `Present` calls through. The DLL stays loaded until the target exits, because another overlay may have saved its address. The next capture wakes it up with new settings.
 
 **About Vulkan:** Godot does not enable the external-memory extensions that the import needs. So when the extension loads, it registers a tiny Vulkan layer contained in its own DLL, scoped to the Godot process through `VK_ADD_LAYER_PATH`. The layer only adds those extensions when Godot creates its device, and does nothing per frame. To turn it off, set `GPU_CAPTURE_NO_VK_LAYER=1`; Vulkan then falls back to copying through system memory.
 

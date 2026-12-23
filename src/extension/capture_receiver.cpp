@@ -19,6 +19,8 @@
 #include <dxgi1_2.h>
 #include <GL/gl.h>
 
+#include <vector>
+
 #define VK_NO_PROTOTYPES
 #define VK_USE_PLATFORM_WIN32_KHR
 #include <vulkan/vulkan.h>
@@ -333,6 +335,43 @@ void GpuCaptureReceiver::set_sender_name(const String &p_name) {
 	if (hdr) RenderingServer::get_singleton()->call_on_render_thread(callable_mp(this, &GpuCaptureReceiver::_close_all));
 }
 
+// D3D12 command lists do not keep their resources alive, and Godot may still be recording or
+// executing a frame that copies from a slot. Objects are let go once those frames are over.
+// Render thread only. What is left when the application quits goes with the process.
+namespace {
+struct LateRelease {
+	IUnknown *object;
+	int64_t frame;
+};
+std::vector<LateRelease> late_releases;
+constexpr int64_t kLateFrames = 6; // more than Godot's largest frame queue
+
+template <typename T>
+void release_late(T *&object) {
+	if (object) late_releases.push_back({ object, Engine::get_singleton()->get_frames_drawn() });
+	object = nullptr;
+}
+} // namespace
+
+void GpuCaptureReceiver::_run_late_releases() {
+	int64_t now = Engine::get_singleton()->get_frames_drawn();
+	size_t kept = 0;
+	for (LateRelease &r : late_releases) {
+		if (now - r.frame > kLateFrames) r.object->Release();
+		else late_releases[kept++] = r;
+	}
+	late_releases.resize(kept);
+}
+
+void GpuCaptureReceiver::set_active(bool p_enabled) {
+	if (p_enabled == active) return;
+	active = p_enabled;
+	if (active) return;
+	connected = false;
+	status = "stopped";
+	if (hdr) RenderingServer::get_singleton()->call_on_render_thread(callable_mp(this, &GpuCaptureReceiver::_close_all));
+}
+
 int64_t GpuCaptureReceiver::get_sender_skipped_frames() const { return hdr ? hdr->skipped_frames : 0; }
 double GpuCaptureReceiver::get_sender_hook_usec() const { return hdr ? hdr->sender_hook_ns_avg / 1000.0 : 0.0; }
 
@@ -341,7 +380,8 @@ void GpuCaptureReceiver::_notification(int p_what) {
 	switch (p_what) {
 		case NOTIFICATION_READY: set_process(true); break;
 		case NOTIFICATION_PROCESS:
-			if (active) RenderingServer::get_singleton()->call_on_render_thread(callable_mp(this, &GpuCaptureReceiver::_render_update));
+			RenderingServer::get_singleton()->call_on_render_thread(active ? callable_mp(this, &GpuCaptureReceiver::_render_update)
+																		   : callable_mp(this, &GpuCaptureReceiver::_run_late_releases));
 			break;
 		case NOTIFICATION_PREDELETE: _close_all(); break;
 	}
@@ -485,8 +525,8 @@ void GpuCaptureReceiver::_close_connection() {
 		vk.destroyCommandPool(vk.device, (VkCommandPool)vk_pool, nullptr);
 		vk_pool = 0;
 	}
-	if (wfence12) { wfence12->Release(); wfence12 = nullptr; }
-	if (rfence12) { rfence12->Release(); rfence12 = nullptr; }
+	release_late(wfence12);
+	release_late(rfence12);
 	if (wfence) { wfence->Release(); wfence = nullptr; }
 	if (rfence) { rfence->Release(); rfence = nullptr; }
 	if (ctx) { ctx->Release(); ctx = nullptr; }
@@ -836,7 +876,7 @@ void GpuCaptureReceiver::_close_generation() {
 		if (gl_tex[i]) { glDeleteTextures(1, &gl_tex[i]); gl_tex[i] = 0; }
 		if (mem_obj[i]) { glx.deleteMem(1, &mem_obj[i]); mem_obj[i] = 0; }
 		if (tex[i]) { tex[i]->Release(); tex[i] = nullptr; }
-		if (res12[i]) { res12[i]->Release(); res12[i] = nullptr; }
+		release_late(res12[i]);
 		if (vk_image[i]) { vk.destroyImage(vk.device, (VkImage)vk_image[i], nullptr); vk_image[i] = 0; }
 		if (vk_mem[i]) { vk.freeMemory(vk.device, (VkDeviceMemory)vk_mem[i], nullptr); vk_mem[i] = 0; }
 		if (slot_nt[i]) { CloseHandle((HANDLE)slot_nt[i]); slot_nt[i] = nullptr; }
@@ -988,6 +1028,7 @@ bool GpuCaptureReceiver::_switch_to(int slot) {
 void GpuCaptureReceiver::_render_update() {
 	int64_t t0 = qpc();
 	frame_counter++;
+	_run_late_releases();
 	bool switched = false;
 
 	if (!_open_header()) {
@@ -1002,12 +1043,10 @@ void GpuCaptureReceiver::_render_update() {
 		status = "sender has no textures (unhooked or between resizes)";
 		return;
 	}
-	if (hdr->sender_pid != sender_pid_open) {
-		if (!_open_connection()) { connected = false; return; }
-	}
-	if (gen != generation) {
-		_close_generation();
-		if (!_open_generation()) { connected = false; return; }
+	if (hdr->sender_pid != sender_pid_open || gen != generation) {
+		// New textures can also mean a sender that was stopped and started again in the same
+		// process, with new fences: always connect from scratch.
+		if (!_open_connection() || !_open_generation()) { connected = false; return; }
 	}
 
 	bool cpu_synced = backend == BK_VK_IMPORT || backend == BK_VK_CPU;

@@ -8,7 +8,7 @@
 namespace godot {
 
 // Loads gpu_capture_hook.dll into a running application at runtime (CreateRemoteThread + LoadLibraryW)
-// and unloads it again, so the application's own files never need to change.
+// and puts it to sleep again, so the application's own files never need to change.
 // Windows x64 only; the target must be a 64-bit process of the same user.
 class GpuCaptureInjector : public RefCounted {
 	GDCLASS(GpuCaptureInjector, RefCounted)
@@ -33,11 +33,13 @@ public:
 	// True if a module with this file name (e.g. "gpu_capture_hook.dll") is loaded in the process.
 	static bool is_module_loaded(int64_t p_pid, const String &p_module_name);
 	// Inject p_dll_path into p_pid; gpu_capture_hook.dll reads p_sender_name / p_log_path from
-	// shared memory while it loads. Returns true on success (see get_last_error otherwise).
+	// shared memory while it loads. Wakes up a sleeping hook. Returns true on success, with
+	// get_last_error "already loaded" if the hook was still sending and kept its old settings.
 	// p_transport: 1 = Spout, 2 = GPU Capture shared textures (default), 3 = both.
 	// p_fps_limit: cap the target's frame rate while hooked (0 = leave it alone).
 	static bool inject(int64_t p_pid, const String &p_dll_path, const String &p_sender_name, const String &p_log_path, int p_transport = 2, int p_fps_limit = 0);
-	// Call gpu_capture_hook_shutdown in the target and FreeLibrary the DLL.
+	// Stop the hook and release everything it holds. The DLL itself stays in the target, asleep,
+	// until the target exits; inject() wakes it up again with new settings.
 	static bool eject(int64_t p_pid, const String &p_dll_path);
 	static String get_last_error() { return String::utf8(last_error_utf8.c_str()); }
 };

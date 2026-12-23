@@ -115,6 +115,7 @@ private:
 	double qpc_to_usec = 0.0;
 
 	void _render_update();
+	void _run_late_releases();
 	bool _open_header();
 	bool _open_connection();
 	bool _open_d3d11_helper();
@@ -139,7 +140,7 @@ public:
 
 	void set_sender_name(const String &p_name);
 	String get_sender_name() const { return sender_name; }
-	void set_active(bool p) { active = p; }
+	void set_active(bool p_enabled);
 	bool get_active() const { return active; }
 	void set_allow_gl_external_objects(bool p) { allow_ext = p; }
 	bool get_allow_gl_external_objects() const { return allow_ext; }

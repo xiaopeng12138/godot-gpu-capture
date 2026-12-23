@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.2
+
+- Fix a crash of the captured application when the capture stopped while another DLL had hooked the same functions. The hook is no longer unloaded: it releases everything it holds, passes calls through, and is woken up again by the next capture.
+- Fix a capture that stayed blank when it was started again on an application that was already captured before.
+- Fix a crash with Direct3D 12 when a capture stopped or the captured window changed size: shared textures were released while the GPU still used them.
+- `is_capturing()` is false right after `stop()`, and the texture is empty instead of showing the last frame.
+
 ## 1.1.1
 
 - Fix a capture that stayed blank when the target was hooked while it was still loading: the hook was loaded, but reported as failed.

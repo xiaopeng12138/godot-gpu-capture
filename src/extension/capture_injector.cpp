@@ -34,7 +34,7 @@ String file_name_of(const String &path) {
 }
 
 // Base address of a module in another process, or nullptr.
-HMODULE remote_module(DWORD pid, const String &module_name) {
+HMODULE remote_module(DWORD pid, const String &module_name, std::wstring *path = nullptr) {
 	// The snapshot fails while the target is loading or unloading modules (ERROR_BAD_LENGTH,
 	// ERROR_PARTIAL_COPY), which is common just after it started: try again for a moment.
 	HANDLE snap = INVALID_HANDLE_VALUE;
@@ -52,6 +52,7 @@ HMODULE remote_module(DWORD pid, const String &module_name) {
 	for (BOOL ok = Module32FirstW(snap, &me); ok; ok = Module32NextW(snap, &me)) {
 		if (_wcsicmp(me.szModule, want.c_str()) == 0) {
 			found = me.hModule;
+			if (path) *path = me.szExePath;
 			break;
 		}
 	}
@@ -75,6 +76,17 @@ DWORD run_remote(HANDLE proc, LPTHREAD_START_ROUTINE fn, LPVOID arg, DWORD timeo
 	}
 	CloseHandle(th);
 	return code;
+}
+
+// Address of an export of a DLL that is loaded in another process, or nullptr. The offset comes
+// from the very file that process loaded, which can be another copy than ours.
+LPTHREAD_START_ROUTINE remote_export(HMODULE remote_base, const std::wstring &path, const char *name) {
+	HMODULE local = LoadLibraryExW(path.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+	if (!local) return nullptr;
+	FARPROC fn = GetProcAddress(local, name);
+	uintptr_t rva = fn ? (uintptr_t)fn - (uintptr_t)local : 0;
+	FreeLibrary(local);
+	return rva ? (LPTHREAD_START_ROUTINE)((uintptr_t)remote_base + rva) : nullptr;
 }
 
 } // namespace
@@ -176,9 +188,16 @@ bool GpuCaptureInjector::inject(int64_t p_pid, const String &p_dll_path, const S
 		set_error("DLL not found: " + p_dll_path);
 		return false;
 	}
-	if (remote_module(pid, file_name_of(p_dll_path))) {
-		set_error("already loaded");
-		return true;
+	std::wstring loaded_path;
+	HMODULE loaded = remote_module(pid, file_name_of(p_dll_path), &loaded_path);
+	LPTHREAD_START_ROUTINE resume = nullptr;
+	if (loaded) {
+		resume = remote_export(loaded, loaded_path, "gpu_capture_hook_resume");
+		if (!resume) {
+			// Loaded by version 1.1.1 or older, which cannot be woken up.
+			set_error("already loaded");
+			return true;
+		}
 	}
 
 	HANDLE proc = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION |
@@ -195,7 +214,7 @@ bool GpuCaptureInjector::inject(int64_t p_pid, const String &p_dll_path, const S
 		return false;
 	}
 
-	// Config the DLL reads from DllMain. Kept alive until LoadLibraryW has returned.
+	// Config the DLL reads while it loads or wakes up. Kept alive until then.
 	char map_name[64];
 	sprintf_s(map_name, "Local\\gpu_capture_cfg_%lu", pid);
 	HANDLE map = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(HookConfig), map_name);
@@ -210,6 +229,16 @@ bool GpuCaptureInjector::inject(int64_t p_pid, const String &p_dll_path, const S
 			cfg->fps_limit = (unsigned)(p_fps_limit > 0 ? p_fps_limit : 0);
 			UnmapViewOfFile(cfg);
 		}
+	}
+
+	if (resume) {
+		String err;
+		DWORD code = run_remote(proc, resume, nullptr, 10000, err);
+		if (code == 2) set_error("already loaded");
+		else if (code != 1) set_error("waking up the hook failed" + (err.is_empty() ? String() : ": " + err));
+		if (map) CloseHandle(map);
+		CloseHandle(proc);
+		return code == 1 || code == 2;
 	}
 
 	size_t bytes = (dll.size() + 1) * sizeof(wchar_t);
@@ -243,45 +272,27 @@ bool GpuCaptureInjector::inject(int64_t p_pid, const String &p_dll_path, const S
 bool GpuCaptureInjector::eject(int64_t p_pid, const String &p_dll_path) {
 	set_error("");
 	DWORD pid = (DWORD)p_pid;
-	HMODULE remote_base = remote_module(pid, file_name_of(p_dll_path));
-	if (!remote_base) {
+	std::wstring loaded_path;
+	HMODULE loaded = remote_module(pid, file_name_of(p_dll_path), &loaded_path);
+	if (!loaded) {
 		set_error("not loaded");
 		return true;
 	}
-
-	// RVA of gpu_capture_hook_shutdown: map our own copy of the DLL without running DllMain.
-	std::wstring dll = to_w(p_dll_path.replace("/", "\\"));
-	HMODULE local = LoadLibraryExW(dll.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
-	if (!local) {
-		set_error(win_error("LoadLibraryEx (local, for export lookup)"));
-		return false;
-	}
-	FARPROC local_fn = GetProcAddress(local, "gpu_capture_hook_shutdown");
-	uintptr_t rva = local_fn ? (uintptr_t)local_fn - (uintptr_t)local : 0;
-	FreeLibrary(local);
-	if (!rva) {
+	LPTHREAD_START_ROUTINE shutdown = remote_export(loaded, loaded_path, "gpu_capture_hook_shutdown");
+	if (!shutdown) {
 		set_error("gpu_capture_hook_shutdown export not found");
 		return false;
 	}
-
 	HANDLE proc = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION |
 					PROCESS_VM_WRITE | PROCESS_VM_READ, FALSE, pid);
 	if (!proc) {
 		set_error(win_error("OpenProcess"));
 		return false;
 	}
+	// The DLL stays loaded on purpose: another hook in the target may still call into it.
 	String err;
-	DWORD safe = run_remote(proc, (LPTHREAD_START_ROUTINE)((uintptr_t)remote_base + rva), nullptr, 10000, err);
-	bool ok = false;
-	if (safe == 1) {
-		auto free_lib = (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "FreeLibrary");
-		run_remote(proc, free_lib, remote_base, 10000, err);
-		ok = remote_module(pid, file_name_of(p_dll_path)) == nullptr;
-		if (!ok) set_error("FreeLibrary did not unload the module" + (err.is_empty() ? String() : ": " + err));
-	} else {
-		// Hooks are off but a thread may still be inside our code: leave the DLL mapped (inert).
-		set_error(safe == 0 ? "hooks removed but DLL left loaded (a thread was still inside the hook)" : err);
-	}
+	bool ok = run_remote(proc, shutdown, nullptr, 10000, err) == 1;
+	if (!ok) set_error("the hook did not stop" + (err.is_empty() ? String() : ": " + err));
 	CloseHandle(proc);
 	return ok;
 }

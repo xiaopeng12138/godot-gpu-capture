@@ -6,8 +6,8 @@
 // single GPU CopyResource on the application's own device; no pixels touch system RAM.
 //
 // Normally loaded at runtime by GpuCaptureInjector (Godot side) through CreateRemoteThread +
-// LoadLibraryW, and unloaded again by calling the exported gpu_capture_hook_shutdown and then
-// FreeLibrary. Nothing in the application's folder has to change. Loading it at process start
+// LoadLibraryW. gpu_capture_hook_shutdown puts it to sleep and gpu_capture_hook_resume wakes it
+// up again; it stays loaded until the application exits. Nothing in the application's folder has to change. Loading it at process start
 // with any DLL loader also works (configure it through the environment variables below).
 //
 // Config, first match wins:
@@ -46,8 +46,11 @@ LARGE_INTEGER g_base_qpc = {};
 LARGE_INTEGER g_qpf_log = {};
 
 void log_line(const char *fmt, ...) {
-	if (!g_log) return;
 	EnterCriticalSection(&g_log_cs);
+	if (!g_log) {
+		LeaveCriticalSection(&g_log_cs);
+		return;
+	}
 	LARGE_INTEGER now;
 	QueryPerformanceCounter(&now);
 	ULARGE_INTEGER t;
@@ -166,7 +169,7 @@ struct FastSender {
 		hdr = (gpucap::Header *)MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(gpucap::Header));
 		if (!hdr) return false;
 		// Keep generation monotonic across hook reloads so receivers notice the new textures.
-		generation = (hdr->magic == gpucap::kMagic && hdr->generation > 0) ? hdr->generation : 0;
+		if (hdr->magic == gpucap::kMagic && hdr->generation > generation) generation = hdr->generation;
 		hdr->generation = 0;
 		hdr->magic = gpucap::kMagic;
 		hdr->version = gpucap::kVersion;
@@ -352,18 +355,18 @@ struct FastSender {
 };
 FastSender g_fast;
 
-// Runtime unload support
-std::atomic<int> g_calls_in_hook{ 0 };     // threads currently inside hook_present*
+// The DLL is never unloaded: another hook in the process may have saved the address of
+// hook_present* and would call into unmapped memory. Stopping releases everything and leaves
+// a pass-through behind (g_released), which gpu_capture_hook_resume wakes up again.
 std::atomic<bool> g_release_requested{ false };
 std::atomic<bool> g_released{ false };
-void **g_vt = nullptr;   // patched IDXGISwapChain vtable
-void **g_vt1 = nullptr;  // patched IDXGISwapChain1 vtable
 
 // Resolve target for MSAA back buffers.
 ID3D11Texture2D *g_resolve = nullptr;
 D3D11_TEXTURE2D_DESC g_resolve_desc = {};
 
 unsigned long long g_frames = 0;
+unsigned long long g_stat_frames = 0; // g_frames at the last stats line
 LARGE_INTEGER g_qpf;
 double g_send_ms_accum = 0.0;
 DWORD g_last_stat_tick = 0;
@@ -495,12 +498,11 @@ void send_frame(IDXGISwapChain *swap) {
 				(g_transport & kSendFast) ? " fast-share" : "", g_spout ? " spout" : "");
 		g_last_stat_tick = now;
 	} else if (now - g_last_stat_tick >= 10000) {
-		static unsigned long long last_frames = 0;
-		unsigned long long n = g_frames - last_frames;
+		unsigned long long n = g_frames - g_stat_frames;
 		log_line("stats: %llu frames in %.1fs (%.1f fps), avg CPU time in hook %.3f ms",
 				n, (now - g_last_stat_tick) / 1000.0, n * 1000.0 / (now - g_last_stat_tick),
 				n ? g_send_ms_accum / n : 0.0);
-		last_frames = g_frames;
+		g_stat_frames = g_frames;
 		g_send_ms_accum = 0.0;
 		g_last_stat_tick = now;
 	}
@@ -515,31 +517,21 @@ void publish_after_present() {
 }
 
 HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT sync, UINT flags) {
-	g_calls_in_hook++;
+	if (g_released.load()) return g_orig_present(swap, sync, flags);
 	if (!(flags & DXGI_PRESENT_TEST)) send_frame(swap);
 	HRESULT hr = g_orig_present(swap, sync, flags);
 	publish_after_present();
 	if (!(flags & DXGI_PRESENT_TEST)) frame_limiter();
-	g_calls_in_hook--;
 	return hr;
 }
 
 HRESULT STDMETHODCALLTYPE hook_present1(IDXGISwapChain1 *swap, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS *p) {
-	g_calls_in_hook++;
+	if (g_released.load()) return g_orig_present1(swap, sync, flags, p);
 	if (!(flags & DXGI_PRESENT_TEST)) send_frame(swap);
 	HRESULT hr = g_orig_present1(swap, sync, flags, p);
 	publish_after_present();
 	if (!(flags & DXGI_PRESENT_TEST)) frame_limiter();
-	g_calls_in_hook--;
 	return hr;
-}
-
-void unpatch_vtable(void **vtable, int index, void *hook, void *orig) {
-	if (!vtable || !orig || vtable[index] != hook) return; // someone hooked over us: leave it
-	DWORD old;
-	if (!VirtualProtect(&vtable[index], sizeof(void *), PAGE_EXECUTE_READWRITE, &old)) return;
-	vtable[index] = orig;
-	VirtualProtect(&vtable[index], sizeof(void *), old, &old);
 }
 
 bool patch_vtable(void **vtable, int index, void *hook, void **orig) {
@@ -553,6 +545,10 @@ bool patch_vtable(void **vtable, int index, void *hook, void **orig) {
 }
 
 DWORD WINAPI install_hooks(LPVOID) {
+	// Pinned: FreeLibrary, also from an older injector, no longer unmaps the code.
+	HMODULE pinned = nullptr;
+	GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, (LPCWSTR)&hook_present, &pinned);
+
 	WNDCLASSEXA wc = { sizeof(wc) };
 	wc.lpfnWndProc = DefWindowProcA;
 	wc.hInstance = g_module;
@@ -582,13 +578,11 @@ DWORD WINAPI install_hooks(LPVOID) {
 
 	void **vt = *reinterpret_cast<void ***>(swap);
 	bool ok = patch_vtable(vt, 8, (void *)&hook_present, (void **)&g_orig_present);
-	if (ok) g_vt = vt;
 	IDXGISwapChain1 *swap1 = nullptr;
 	bool ok1 = false;
 	if (SUCCEEDED(swap->QueryInterface(__uuidof(IDXGISwapChain1), (void **)&swap1)) && swap1) {
 		void **vt1 = *reinterpret_cast<void ***>(swap1);
 		ok1 = patch_vtable(vt1, 22, (void *)&hook_present1, (void **)&g_orig_present1);
-		if (ok1) g_vt1 = vt1;
 		swap1->Release();
 	}
 	log_line("Hooked IDXGISwapChain::Present=%d Present1=%d (vtable %p)", ok, ok1, vt);
@@ -600,34 +594,100 @@ DWORD WINAPI install_hooks(LPVOID) {
 	return 0;
 }
 
+// Settings from the injector if there are any, else from the environment. Also called from
+// DllMain: only kernel32 calls here (loader lock).
+void read_config(const char *event) {
+	gpucap::HookConfig cfg = {};
+	char map_name[64];
+	sprintf_s(map_name, "Local\\gpu_capture_cfg_%lu", GetCurrentProcessId());
+	HANDLE h = OpenFileMappingA(FILE_MAP_READ, FALSE, map_name);
+	if (h) {
+		void *v = MapViewOfFile(h, FILE_MAP_READ, 0, 0, sizeof(cfg));
+		if (v) {
+			memcpy(&cfg, v, sizeof(cfg));
+			UnmapViewOfFile(v);
+		}
+		CloseHandle(h);
+		if (cfg.magic != gpucap::kHookConfigMagic) cfg = {};
+		cfg.sender_name[255] = 0;
+		cfg.log_path[519] = 0;
+	}
+
+	char path[MAX_PATH];
+	DWORD n = 0;
+	if (cfg.log_path[0]) {
+		strcpy_s(path, cfg.log_path);
+		n = 1;
+	} else {
+		n = GetEnvironmentVariableA("GPU_CAPTURE_LOG", path, MAX_PATH);
+	}
+	if (n == 0 || n >= MAX_PATH) {
+		GetModuleFileNameA(g_module, path, MAX_PATH);
+		char *slash = strrchr(path, '\\');
+		if (slash) strcpy_s(slash + 1, MAX_PATH - (slash + 1 - path), "gpu_capture_hook.log");
+	}
+	EnterCriticalSection(&g_log_cs);
+	if (g_log) fclose(g_log);
+	g_log = _fsopen(path, "a", _SH_DENYNO); // readable while the target runs
+	LeaveCriticalSection(&g_log_cs);
+
+	char name[256];
+	n = GetEnvironmentVariableA("GPU_CAPTURE_NAME", name, sizeof(name));
+	if (n > 0 && n < sizeof(name)) g_sender_name = name;
+	if (cfg.sender_name[0]) g_sender_name = cfg.sender_name;
+	char tr[16];
+	n = GetEnvironmentVariableA("GPU_CAPTURE_TRANSPORT", tr, sizeof(tr));
+	if (n > 0 && n < sizeof(tr)) g_transport = !_stricmp(tr, "spout") ? kSendSpout : !_stricmp(tr, "both") ? (kSendSpout | kSendFast) : kSendFast;
+	if (cfg.transport) g_transport = cfg.transport;
+	g_fps_limit = cfg.fps_limit;
+
+	char exe[MAX_PATH];
+	GetModuleFileNameA(nullptr, exe, MAX_PATH);
+	log_line("gpu_capture_hook %s %s (pid %lu), sender name \"%s\", transport%s%s, fps cap %u, config from %s", event, exe, GetCurrentProcessId(),
+			g_sender_name.c_str(), (g_transport & kSendFast) ? " fast" : "", (g_transport & kSendSpout) ? " spout" : "", g_fps_limit,
+			cfg.magic ? "injector" : "environment/defaults");
+}
+
 } // namespace
 
-using gpucap::HookConfig;
-
-// Called by the injector in its own remote thread before FreeLibrary.
-// Releases the sender on the render thread, restores the vtables and waits until no thread
-// is executing hook code, so the DLL can be unloaded safely. Returns 1 when safe to unload.
+// Called by the injector in its own remote thread. Releases the sender on the render thread
+// and leaves the hooks as a pass-through. Returns 1 when everything is released.
 extern "C" __declspec(dllexport) DWORD WINAPI gpu_capture_hook_shutdown(LPVOID) {
+	if (g_released.load()) return 1;
 	log_line("Shutdown requested");
 	g_release_requested = true;
 	for (int i = 0; i < 100 && !g_released.load(); i++) Sleep(10); // target presents at >= 10 fps
-	unpatch_vtable(g_vt, 8, (void *)&hook_present, (void *)g_orig_present);
-	unpatch_vtable(g_vt1, 22, (void *)&hook_present1, (void *)g_orig_present1);
 	if (!g_released.load()) {
 		// Target is not presenting (minimised/paused); release from here instead.
 		while (g_in_send.exchange(true)) Sleep(1);
-		release_sender();
-		g_released = true;
-		log_line("Sender released from shutdown thread (no Present seen)");
+		if (!g_released.load()) {
+			release_sender();
+			g_released = true;
+			log_line("Sender released from shutdown thread (no Present seen)");
+		}
+		g_in_send = false;
 	}
-	int spins = 0;
-	while (g_calls_in_hook.load() > 0 && spins++ < 500) Sleep(2);
-	Sleep(50); // let a thread that just decremented the counter leave our code
-	bool safe = g_calls_in_hook.load() == 0;
-	log_line("Hooks removed after %llu frames; safe to unload=%d", g_frames, safe);
+	log_line("Capture stopped after %llu frames; the hook sleeps until it is needed again", g_frames);
+	EnterCriticalSection(&g_log_cs);
 	if (g_log) { fclose(g_log); g_log = nullptr; }
-	return safe ? 1 : 0;
+	LeaveCriticalSection(&g_log_cs);
+	return 1;
 }
+
+// Called by the injector when the DLL is already in the process. Returns 1 when a sleeping
+// hook was woken up with new settings, 2 when it was still sending (nothing changed).
+extern "C" __declspec(dllexport) DWORD WINAPI gpu_capture_hook_resume(LPVOID) {
+	if (!g_released.load()) return 2;
+	while (g_in_send.exchange(true)) Sleep(1); // the render thread reads the settings under this flag
+	read_config("woken up in");
+	g_frames = g_stat_frames = 0;
+	g_send_ms_accum = 0.0;
+	g_release_requested = false;
+	g_released = false;
+	g_in_send = false;
+	return 1;
+}
+
 
 BOOL APIENTRY DllMain(HMODULE mod, DWORD reason, LPVOID) {
 	if (reason == DLL_PROCESS_ATTACH) {
@@ -643,55 +703,7 @@ BOOL APIENTRY DllMain(HMODULE mod, DWORD reason, LPVOID) {
 		}
 		QueryPerformanceFrequency(&g_qpf);
 
-		// Config from the injector, if any. Only kernel32 calls here (loader lock).
-		HookConfig cfg = {};
-		{
-			char map_name[64];
-			sprintf_s(map_name, "Local\\gpu_capture_cfg_%lu", GetCurrentProcessId());
-			HANDLE h = OpenFileMappingA(FILE_MAP_READ, FALSE, map_name);
-			if (h) {
-				void *v = MapViewOfFile(h, FILE_MAP_READ, 0, 0, sizeof(cfg));
-				if (v) {
-					memcpy(&cfg, v, sizeof(cfg));
-					UnmapViewOfFile(v);
-				}
-				CloseHandle(h);
-				if (cfg.magic != gpucap::kHookConfigMagic) cfg = {};
-				cfg.sender_name[255] = 0;
-				cfg.log_path[519] = 0;
-			}
-		}
-
-		char path[MAX_PATH];
-		DWORD n = 0;
-		if (cfg.log_path[0]) {
-			strcpy_s(path, cfg.log_path);
-			n = 1;
-		} else {
-			n = GetEnvironmentVariableA("GPU_CAPTURE_LOG", path, MAX_PATH);
-		}
-		if (n == 0 || n >= MAX_PATH) {
-			GetModuleFileNameA(mod, path, MAX_PATH);
-			char *slash = strrchr(path, '\\');
-			if (slash) strcpy_s(slash + 1, MAX_PATH - (slash + 1 - path), "gpu_capture_hook.log");
-		}
-		g_log = _fsopen(path, "a", _SH_DENYNO); // readable while the target runs
-
-		char name[256];
-		n = GetEnvironmentVariableA("GPU_CAPTURE_NAME", name, sizeof(name));
-		if (n > 0 && n < sizeof(name)) g_sender_name = name;
-		if (cfg.sender_name[0]) g_sender_name = cfg.sender_name;
-		char tr[16];
-		n = GetEnvironmentVariableA("GPU_CAPTURE_TRANSPORT", tr, sizeof(tr));
-		if (n > 0 && n < sizeof(tr)) g_transport = !_stricmp(tr, "spout") ? kSendSpout : !_stricmp(tr, "both") ? (kSendSpout | kSendFast) : kSendFast;
-		if (cfg.transport) g_transport = cfg.transport;
-		g_fps_limit = cfg.fps_limit;
-
-		char exe[MAX_PATH];
-		GetModuleFileNameA(nullptr, exe, MAX_PATH);
-		log_line("gpu_capture_hook loaded into %s (pid %lu), sender name \"%s\", transport%s%s, fps cap %u, config from %s", exe, GetCurrentProcessId(),
-				g_sender_name.c_str(), (g_transport & kSendFast) ? " fast" : "", (g_transport & kSendSpout) ? " spout" : "", g_fps_limit,
-				cfg.magic ? "injector" : "environment/defaults");
+		read_config("loaded into");
 
 		HANDLE th = CreateThread(nullptr, 0, install_hooks, nullptr, 0, nullptr);
 		if (th) CloseHandle(th);
