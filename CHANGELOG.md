@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.4
+
+- `GpuCaptureReceiver.get_frame_rid()`: the texture of the newest frame itself, for native code that needs its handle.
+
 ## 1.1.3
 
 - `ProcessCapture` no longer stalls the main thread for several milliseconds twice a second. The search for the target runs on a worker thread, and stops while the target is connected.

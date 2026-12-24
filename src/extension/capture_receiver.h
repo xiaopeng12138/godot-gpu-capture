@@ -93,6 +93,7 @@ private:
 	void *slot_nt[kSlots] = {};
 	unsigned int gl_tex[kSlots] = {};
 	RID slot_rid[kSlots];
+	RID frame_rid; // the one that shows now
 	int held = -1;
 	int prev_held = -1;
 	int64_t frame_counter = 0;
@@ -147,6 +148,9 @@ public:
 	void set_allow_vulkan_import(bool p) { allow_vk_import = p; }
 	bool get_allow_vulkan_import() const { return allow_vk_import; }
 	Ref<Texture2D> get_texture() const { return texture; }
+	/// Texture of the newest frame itself. The object in get_texture() only points at it, so its native
+	/// handle never changes. Ask again for every frame.
+	RID get_frame_rid() const { return frame_rid; }
 
 	bool is_connected_to_sender() const { return connected; }
 	String get_status() const { return status; }

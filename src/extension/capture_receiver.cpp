@@ -303,6 +303,7 @@ void GpuCaptureReceiver::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_allow_vulkan_import", "enabled"), &GpuCaptureReceiver::set_allow_vulkan_import);
 	ClassDB::bind_method(D_METHOD("get_allow_vulkan_import"), &GpuCaptureReceiver::get_allow_vulkan_import);
 	ClassDB::bind_method(D_METHOD("get_texture"), &GpuCaptureReceiver::get_texture);
+	ClassDB::bind_method(D_METHOD("get_frame_rid"), &GpuCaptureReceiver::get_frame_rid);
 	ClassDB::bind_method(D_METHOD("is_connected_to_sender"), &GpuCaptureReceiver::is_connected_to_sender);
 	ClassDB::bind_method(D_METHOD("get_status"), &GpuCaptureReceiver::get_status);
 	ClassDB::bind_method(D_METHOD("get_path_name"), &GpuCaptureReceiver::get_path_name);
@@ -867,6 +868,7 @@ void GpuCaptureReceiver::_close_generation() {
 	RenderingDevice *rd = rs->get_rendering_device();
 	for (int i = 0; i < kSlots; i++) {
 		if (slot_rid[i].is_valid()) {
+			if (frame_rid == slot_rid[i]) frame_rid = RID();
 			texture->_detach_base(slot_rid[i]);
 			rs->free_rid(slot_rid[i]);
 			slot_rid[i] = RID();
@@ -1064,7 +1066,8 @@ void GpuCaptureReceiver::_render_update() {
 			prev_held = held;
 			held = latest;
 			bool single = backend != BK_GL_EXT; // one display texture
-			texture->_set_backing(slot_rid[single ? 0 : held], width, height, false);
+			frame_rid = slot_rid[single ? 0 : held];
+			texture->_set_backing(frame_rid, width, height, false);
 			frames_received++;
 			if (backend == BK_VK_IMPORT && (frames_received == 30 || frames_received == 300) && getenv("GPUCAP_DEBUG_READBACK")) {
 				PackedByteArray px = RenderingServer::get_singleton()->get_rendering_device()->texture_get_data(rd_dst, 0);
