@@ -167,7 +167,9 @@ double GpuCaptureInjector::get_process_age(int64_t p_pid) {
 	if (!proc) return -1.0;
 	FILETIME c, e, k, u, now;
 	double age = -1.0;
-	if (GetProcessTimes(proc, &c, &e, &k, &u)) {
+	DWORD code = STILL_ACTIVE;
+	// An ended process can still be opened while someone holds a handle to it.
+	if (GetExitCodeProcess(proc, &code) && code == STILL_ACTIVE && GetProcessTimes(proc, &c, &e, &k, &u)) {
 		GetSystemTimeAsFileTime(&now);
 		ULARGE_INTEGER a{ { c.dwLowDateTime, c.dwHighDateTime } }, b{ { now.dwLowDateTime, now.dwHighDateTime } };
 		age = double(b.QuadPart - a.QuadPart) / 1e7;

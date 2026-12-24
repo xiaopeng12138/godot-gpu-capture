@@ -118,6 +118,10 @@ var _failed_pid := 0
 var _failed_attempts := 0
 var _retry_at_msec := 0
 var _poll := 0.0
+# Looking through all processes takes milliseconds, too long for a frame: a worker thread does it.
+var _search_task := -1
+var _search := {}
+var _pid_age := 0.0
 var _last_frames := 0
 var _size := Vector2i.ZERO
 var _render_loop_was := true
@@ -203,15 +207,48 @@ func _process(delta: float) -> void:
 
 	if not _running:
 		return
+	if _search_task != -1:
+		if not WorkerThreadPool.is_task_completed(_search_task):
+			return
+		_finish_search()
+		# The target may have been changed meanwhile.
+		if _search.target == target and _search.mode == target_mode:
+			_update_target(_search.pid, _search.loaded)
+			return
+		_poll = 0.0
 	_poll -= delta
 	if _poll > 0.0:
 		return
 	_poll = 0.5
-	_update_target()
+	if pid != 0 and (_hooked_by_us or receiver.is_connected_to_sender()) and _is_same_process():
+		status = receiver.get_status()
+		return
+	_search = {target = target, mode = target_mode, pid = 0, loaded = false}
+	_search_task = WorkerThreadPool.add_task(_look_for_target.bind(_search, _hook_path().get_file()), false, "Find capture target")
 
 
-func _update_target() -> void:
-	var found := _find_target()
+func _finish_search() -> void:
+	if _search_task != -1:
+		WorkerThreadPool.wait_for_task_completion(_search_task)
+		_search_task = -1
+
+
+# Windows gives the ids of ended processes to new ones, which are younger.
+func _is_same_process() -> bool:
+	var age := GpuCaptureInjector.get_process_age(pid)
+	var same := age >= _pid_age
+	_pid_age = age
+	return same
+
+
+# On a worker thread: only reads its arguments.
+static func _look_for_target(search: Dictionary, hook_file: String) -> void:
+	var found := _find_target(search.target, search.mode)
+	search.loaded = found != 0 and GpuCaptureInjector.is_module_loaded(found, hook_file)
+	search.pid = found
+
+
+func _update_target(found: int, loaded: bool) -> void:
 	if found == 0:
 		if pid != 0:
 			capture_stopped.emit(pid)
@@ -230,7 +267,6 @@ func _update_target() -> void:
 
 	var hook := _hook_path()
 	var stream := sender_name if sender_name != "" else "GpuCapture_%d" % found
-	var loaded := GpuCaptureInjector.is_module_loaded(found, hook.get_file())
 	var age := GpuCaptureInjector.get_process_age(found)
 	if not loaded and age < inject_delay:
 		status = "found %s (pid %d), hooking in %.0f s" % [_describe_target(), found, inject_delay - age]
@@ -252,6 +288,7 @@ func _update_target() -> void:
 
 func _attach(p_pid: int, stream: String, by_us: bool) -> void:
 	pid = p_pid
+	_pid_age = 0.0
 	_hooked_by_us = by_us
 	receiver.sender_name = stream
 	receiver.active = true
@@ -259,16 +296,16 @@ func _attach(p_pid: int, stream: String, by_us: bool) -> void:
 	capture_started.emit(pid)
 
 
-func _find_target() -> int:
-	if target == "":
+static func _find_target(what: String, mode: TargetMode) -> int:
+	if what == "":
 		return 0
-	match target_mode:
+	match mode:
 		TargetMode.EXECUTABLE_NAME:
-			return GpuCaptureInjector.find_process(target)
+			return GpuCaptureInjector.find_process(what)
 		TargetMode.WINDOW_TITLE:
-			return GpuCaptureInjector.find_process_by_window(target)
+			return GpuCaptureInjector.find_process_by_window(what)
 		TargetMode.PROCESS_ID:
-			var p := int(target)
+			var p := int(what)
 			return p if GpuCaptureInjector.get_process_age(p) >= 0.0 else 0
 	return 0
 
@@ -342,6 +379,7 @@ func _set_material_texture(mat: Material, tex: Texture2D) -> void:
 func _exit_tree() -> void:
 	if Engine.is_editor_hint():
 		return
+	_finish_search()
 	if remove_hook_on_exit:
 		remove_hook()
 	if draw_only_on_new_frames and not RenderingServer.render_loop_enabled:

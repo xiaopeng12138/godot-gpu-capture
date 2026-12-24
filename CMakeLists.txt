@@ -10,7 +10,7 @@
 #
 # Dependencies are fetched at pinned commits unless *_DIR points at a local checkout.
 cmake_minimum_required(VERSION 3.20)
-project(godot_gpu_capture VERSION 1.1.2 LANGUAGES CXX)
+project(godot_gpu_capture VERSION 1.1.3 LANGUAGES CXX)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "GPU Capture builds for Windows x64 only")

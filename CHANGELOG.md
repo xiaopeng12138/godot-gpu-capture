@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.3
+
+- `ProcessCapture` no longer stalls the main thread for several milliseconds twice a second. The search for the target runs on a worker thread, and stops while the target is connected.
+
 ## 1.1.2
 
 - Fix a crash of the captured application when the capture stopped while another DLL had hooked the same functions. The hook is no longer unloaded: it releases everything it holds, passes calls through, and is woken up again by the next capture.
