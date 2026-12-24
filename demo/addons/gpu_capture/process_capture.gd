@@ -236,9 +236,11 @@ func _finish_search() -> void:
 # Windows gives the ids of ended processes to new ones, which are younger.
 func _is_same_process() -> bool:
 	var age := GpuCaptureInjector.get_process_age(pid)
-	var same := age >= _pid_age
+	# An ended process (-1) may still be listed for a moment, so the last age stays: it must not pass next time.
+	if age < 0.0 or age < _pid_age:
+		return false
 	_pid_age = age
-	return same
+	return true
 
 
 # On a worker thread: only reads its arguments.
