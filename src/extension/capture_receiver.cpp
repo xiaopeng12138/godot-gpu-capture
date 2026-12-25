@@ -893,6 +893,7 @@ void GpuCaptureReceiver::_close_generation() {
 	if (rd && rd_dst.is_valid()) { rd->free_rid(rd_dst); rd_dst = RID(); }
 	vk_dst_image = 0;
 	vk_dst_ready = false;
+	vk_dst_cleared = false;
 	for (int i = 0; i < kSlots; i++) vk_slot_fence[i] = 0;
 	generation = 0;
 }
@@ -951,6 +952,11 @@ bool GpuCaptureReceiver::_switch_to(int slot) {
 		case BK_VK_IMPORT: {
 			// The sender's copy into this slot already finished (complete_slot): no GPU wait needed.
 			if (wfence->GetCompletedValue() < wv) return false;
+			// Godot submits the clear of a new display texture with this frame, after our copy.
+			if (!vk_dst_cleared) {
+				vk_dst_cleared = true;
+				return false;
+			}
 			int k = vk_next++ % kVkCmd;
 			VkFence fence = (VkFence)vk_fence[k];
 			if (vk.getFenceStatus(vk.device, fence) != VK_SUCCESS) vk.waitForFences(vk.device, 1, &fence, VK_TRUE, 50000000ull);

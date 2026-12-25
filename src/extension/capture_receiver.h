@@ -85,6 +85,7 @@ private:
 	uint32_t vk_family = 0;
 	uint32_t vk_next = 0;
 	bool vk_dst_ready = false;
+	bool vk_dst_cleared = false;
 	int vk_slot_fence[kSlots] = {}; // 1 + command buffer that last copied the slot, 0 = free
 	// RenderingDevice textures (D3D12 / Vulkan)
 	RID rd_tex[kSlots];
