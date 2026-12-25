@@ -11,7 +11,8 @@ extends Node
 ##
 ## Use [member texture] like any other texture, or set [member apply_to] and the node assigns it
 ## for you. Works on every Godot renderer (Compatibility/OpenGL, Forward+ and Mobile on
-## Direct3D 12 or Vulkan). The target must be a 64-bit Direct3D 11 application.
+## Direct3D 12 or Vulkan). The target must be a Direct3D 11 or
+## Direct3D 9 application, 32 or 64 bit.
 ##
 ## [codeblock]
 ## var capture := ProcessCapture.new()
@@ -35,6 +36,7 @@ enum TargetMode {
 	PROCESS_ID, ## [member target] is a process id.
 }
 
+## GpuCaptureInjector takes the x86_32 file next to it when the target is a 32-bit process.
 const HOOK_FILE := "gpu_capture_hook.windows.x86_64.dll"
 
 ## How [member target] is matched.

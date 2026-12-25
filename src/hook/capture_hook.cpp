@@ -1,9 +1,10 @@
-// gpu_capture_hook.dll - hooks a running DirectX 11 application and shares every frame it
+// gpu_capture_hook.dll - hooks a running Direct3D 11 or 9 application and shares every frame it
 // presents through GPU textures (GPU Capture protocol, optionally also as a Spout sender).
 //
 // Hooks IDXGISwapChain::Present / IDXGISwapChain1::Present1 and publishes the
 // back buffer. The copy back buffer -> shared texture is a
 // single GPU CopyResource on the application's own device; no pixels touch system RAM.
+// Direct3D 9: see d3d9_capture.h.
 //
 // Normally loaded at runtime by GpuCaptureInjector (Godot side) through CreateRemoteThread +
 // LoadLibraryW. gpu_capture_hook_shutdown puts it to sleep and gpu_capture_hook_resume wakes it
@@ -18,16 +19,20 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <d3d9.h>
 #include <d3d11_4.h>
 #include <dxgi1_2.h>
+#include <algorithm>
 #include <climits>
 #include <atomic>
 #include <cstdio>
 #include <cstdarg>
 #include <string>
+#include <vector>
 #include <share.h>
 
 #include "SpoutDX.h"
+#include "detours.h"
 #include "gpu_capture_protocol.h"
 
 #pragma comment(lib, "d3d11.lib")
@@ -94,7 +99,8 @@ unsigned g_fps_limit = 0; // 0 = leave the target's frame rate alone
 // Optional frame cap, applied right after the target's Present returns: the frame already
 // went to the screen, so the cap only delays the start of the next frame (no added display
 // latency) and stops the GPU from rendering frames nobody can see.
-void frame_limiter() {
+// `poll` runs about once a millisecond during the wait, until it returns false.
+void frame_limiter(bool (*poll)() = nullptr) {
 	unsigned limit = g_fps_limit;
 	if (!limit) return;
 	static LARGE_INTEGER qpf = {}, next = {};
@@ -110,11 +116,16 @@ void frame_limiter() {
 	next.QuadPart += period;
 	LONGLONG remain = next.QuadPart - now.QuadPart;
 	LONGLONG coarse = remain - qpf.QuadPart / 2000; // sleep all but the last 0.5 ms
-	if (coarse > 0 && timer) {
+	while (coarse > 0 && timer) {
+		bool polling = poll && poll();
+		LONGLONG part = polling ? std::min(coarse, qpf.QuadPart / 1000) : coarse;
 		LARGE_INTEGER due;
-		due.QuadPart = -(LONGLONG)(coarse * 10000000.0 / qpf.QuadPart);
+		due.QuadPart = -(LONGLONG)(part * 10000000.0 / qpf.QuadPart);
 		SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
 		WaitForSingleObject(timer, 100);
+		if (!polling) break;
+		QueryPerformanceCounter(&now);
+		coarse = next.QuadPart - now.QuadPart - qpf.QuadPart / 2000;
 	}
 	do { QueryPerformanceCounter(&now); YieldProcessor(); } while (now.QuadPart < next.QuadPart);
 }
@@ -127,7 +138,7 @@ struct FastSender {
 	HANDLE slot_nt[gpucap::kSlots] = {};
 	UINT w = 0, h = 0;
 	DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
-	LONG generation = 0;
+	static inline LONG generation = 0; // shared, so receivers also notice when another sender takes over
 	LARGE_INTEGER qpf = {};
 	ID3D11Device5 *dev5 = nullptr;
 	ID3D11DeviceContext4 *ctx4 = nullptr;
@@ -141,6 +152,10 @@ struct FastSender {
 	int pending_slot = -1;
 	unsigned long long gpu_waits = 0;
 	LONG64 copy_ns = 0;
+	LONG64 game_ns = -1; // cost for the target when another thread sends; -1 = this thread's own time
+	// Leave slots alone whose reads are not finished, in place of a GPU wait: a receiver that was
+	// killed never signals them.
+	bool skip_unread = false;
 	double prof[3] = {};
 	long prof_n = 0;
 
@@ -175,8 +190,8 @@ struct FastSender {
 		hdr->version = gpucap::kVersion;
 		hdr->slot_count = gpucap::kSlots;
 		hdr->sender_pid = GetCurrentProcessId();
-		hdr->write_fence_handle = (uint64_t)wfence_handle;
-		hdr->read_fence_handle = (uint64_t)rfence_handle;
+		hdr->write_fence_handle = (uint64_t)(uintptr_t)wfence_handle;
+		hdr->read_fence_handle = (uint64_t)(uintptr_t)rfence_handle;
 		hdr->read_fence_next = 0;
 		hdr->latest_slot = -1;
 		hdr->reader_mask = 0;
@@ -246,7 +261,7 @@ struct FastSender {
 				release_slots();
 				return false;
 			}
-			hdr->slot_handle[i] = (uint64_t)sh;
+			hdr->slot_handle[i] = (uint64_t)(uintptr_t)sh;
 			hdr->slot_write_value[i] = 0;
 			hdr->slot_read_value[i] = 0;
 		}
@@ -268,6 +283,13 @@ struct FastSender {
 	bool copy(ID3D11Device *dev, ID3D11DeviceContext *ctx, const std::string &name, ID3D11Texture2D *src, const D3D11_TEXTURE2D_DESC &sd) {
 		LARGE_INTEGER t0, t1, t2;
 		QueryPerformanceCounter(&t0);
+		// When a receiver is killed, Windows sets the fences it had open to the highest value. Every
+		// later wait passes at once and shows slots before they are written: start over with new ones.
+		if (hdr && (wfence->GetCompletedValue() == UINT64_MAX || rfence->GetCompletedValue() == UINT64_MAX)) {
+			log_line("shared textures: the receiver ended without closing its fences, replacing them");
+			close();
+			wvalue = 0;
+		}
 		if (!open(dev, ctx, name)) return false;
 		if (!tex[0] || sd.Width != w || sd.Height != h || sd.Format != fmt) {
 			if (!create_slots(sd)) return false;
@@ -288,6 +310,7 @@ struct FastSender {
 			LONG64 oldest = LLONG_MAX;
 			for (int i = 0; i < gpucap::kSlots; i++) {
 				if (i == latest || i == complete || (mask & (1 << i))) continue;
+				if (skip_unread && (UINT64)hdr->slot_read_value[i] > rfence->GetCompletedValue()) continue;
 				if (hdr->slot_write_value[i] < oldest) { oldest = hdr->slot_write_value[i]; slot = i; }
 			}
 			if (slot < 0) break;
@@ -341,11 +364,11 @@ struct FastSender {
 		InterlockedExchange(&hdr->latest_slot, slot);
 		InterlockedExchange64(&hdr->publish_qpc, t1.QuadPart);
 		InterlockedIncrement64(&hdr->frame);
-		LONG64 ns = copy_ns + (LONG64)((t1.QuadPart - t0.QuadPart) * 1e9 / (double)qpf.QuadPart);
+		LONG64 ns = game_ns >= 0 ? game_ns : copy_ns + (LONG64)((t1.QuadPart - t0.QuadPart) * 1e9 / (double)qpf.QuadPart);
 		LONG64 avg = hdr->sender_hook_ns_avg;
 		hdr->sender_hook_ns_avg = avg ? (avg * 31 + ns) / 32 : ns;
 		prof[2] += double(t1.QuadPart - t0.QuadPart);
-		if (++prof_n % 5000 == 0) {
+		if (++prof_n % 5000 == 0 && game_ns < 0) {
 			double k = 1e6 / qpf.QuadPart / 5000;
 			log_line("shared textures us/frame: slot pick + gpu wait %.2f, copy %.2f, signal after Present %.2f (moves the flush out of Present); GPU waits queued so far %llu",
 					prof[0] * k, prof[1] * k, prof[2] * k, gpu_waits);
@@ -370,6 +393,7 @@ unsigned long long g_stat_frames = 0; // g_frames at the last stats line
 LARGE_INTEGER g_qpf;
 double g_send_ms_accum = 0.0;
 DWORD g_last_stat_tick = 0;
+std::atomic<DWORD> g_d3d11_tick{ 0 }; // last frame of a D3D11 swap chain
 
 void release_sender() {
 	g_fast.close();
@@ -384,18 +408,38 @@ void release_sender() {
 	g_swapchain = nullptr;
 }
 
+void count_frame(double hook_ms) {
+	g_frames++;
+	g_send_ms_accum += hook_ms;
+	DWORD now = GetTickCount();
+	if (g_frames == 1) {
+		g_last_stat_tick = now;
+	} else if (now - g_last_stat_tick >= 10000) {
+		unsigned long long n = g_frames - g_stat_frames;
+		log_line("stats: %llu frames in %.1fs (%.1f fps), avg CPU time in hook %.3f ms",
+				n, (now - g_last_stat_tick) / 1000.0, n * 1000.0 / (now - g_last_stat_tick),
+				n ? g_send_ms_accum / n : 0.0);
+		g_stat_frames = g_frames;
+		g_send_ms_accum = 0.0;
+		g_last_stat_tick = now;
+	}
+}
+
+#include "d3d9_capture.h"
+
 void send_frame(IDXGISwapChain *swap) {
 	if (g_released.load()) return;
 	if (g_in_send.exchange(true)) return;
 	if (g_release_requested.load()) {
 		// Release on the target's render thread, which owns the immediate context.
 		release_sender();
+		g_d3d9.abandon();
 		log_line("Sender released on render thread (shutdown requested)");
 		g_released = true;
 		g_in_send = false;
 		return;
 	}
-	if (g_disabled.load()) { g_in_send = false; return; }
+	if (g_disabled.load() || g_d3d9.is_streaming()) { g_in_send = false; return; }
 
 	if (swap != g_swapchain) {
 		// First frame, or the game recreated its swap chain.
@@ -426,6 +470,7 @@ void send_frame(IDXGISwapChain *swap) {
 					g_spout->SetSenderName(g_sender_name.c_str());
 				}
 			}
+			g_d3d9.abandon();
 			log_line("Attached to target D3D11 device %p, feature level 0x%x", dev, dev->GetFeatureLevel());
 		} else {
 			dev->Release();
@@ -438,9 +483,11 @@ void send_frame(IDXGISwapChain *swap) {
 				sd.SampleDesc.Count, sd.BufferCount, (int)sd.SwapEffect, sd.Windowed);
 	}
 
+	g_d3d11_tick = GetTickCount();
 	LARGE_INTEGER t0, t1;
 	QueryPerformanceCounter(&t0);
 
+	bool sent = false;
 	ID3D11Texture2D *back = nullptr;
 	if (SUCCEEDED(swap->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&back)) && back) {
 		D3D11_TEXTURE2D_DESC desc;
@@ -486,27 +533,15 @@ void send_frame(IDXGISwapChain *swap) {
 			log_line("SendTexture failed (fmt=%d %ux%u)", (int)desc.Format, desc.Width, desc.Height);
 		}
 		back->Release();
-		g_frames++;
+		sent = true;
 	}
 
 	QueryPerformanceCounter(&t1);
-	g_send_ms_accum += double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(g_qpf.QuadPart);
-
-	DWORD now = GetTickCount();
-	if (g_frames == 1) {
+	if (sent) count_frame(double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(g_qpf.QuadPart));
+	if (sent && g_frames == 1) {
 		log_line("First frame sent as \"%s\" via%s%s", g_sender_name.c_str(),
 				(g_transport & kSendFast) ? " fast-share" : "", g_spout ? " spout" : "");
-		g_last_stat_tick = now;
-	} else if (now - g_last_stat_tick >= 10000) {
-		unsigned long long n = g_frames - g_stat_frames;
-		log_line("stats: %llu frames in %.1fs (%.1f fps), avg CPU time in hook %.3f ms",
-				n, (now - g_last_stat_tick) / 1000.0, n * 1000.0 / (now - g_last_stat_tick),
-				n ? g_send_ms_accum / n : 0.0);
-		g_stat_frames = g_frames;
-		g_send_ms_accum = 0.0;
-		g_last_stat_tick = now;
 	}
-
 	g_in_send = false;
 }
 
@@ -544,17 +579,8 @@ bool patch_vtable(void **vtable, int index, void *hook, void **orig) {
 	return true;
 }
 
-DWORD WINAPI install_hooks(LPVOID) {
-	// Pinned: FreeLibrary, also from an older injector, no longer unmaps the code.
-	HMODULE pinned = nullptr;
-	GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, (LPCWSTR)&hook_present, &pinned);
-
-	WNDCLASSEXA wc = { sizeof(wc) };
-	wc.lpfnWndProc = DefWindowProcA;
-	wc.hInstance = g_module;
-	wc.lpszClassName = "gpu_capture_dummy";
-	RegisterClassExA(&wc);
-	HWND hwnd = CreateWindowExA(0, wc.lpszClassName, "", WS_OVERLAPPEDWINDOW, 0, 0, 16, 16, nullptr, nullptr, g_module, nullptr);
+void install_d3d11_hooks() {
+	HWND hwnd = CreateWindowExA(0, "gpu_capture_dummy", "", WS_OVERLAPPEDWINDOW, 0, 0, 16, 16, nullptr, nullptr, g_module, nullptr);
 
 	DXGI_SWAP_CHAIN_DESC sd = {};
 	sd.BufferCount = 1;
@@ -573,7 +599,7 @@ DWORD WINAPI install_hooks(LPVOID) {
 	if (FAILED(hr)) {
 		log_line("Dummy D3D11CreateDeviceAndSwapChain failed hr=0x%08lx - no hook", (unsigned long)hr);
 		DestroyWindow(hwnd);
-		return 0;
+		return;
 	}
 
 	void **vt = *reinterpret_cast<void ***>(swap);
@@ -591,6 +617,28 @@ DWORD WINAPI install_hooks(LPVOID) {
 	dev->Release();
 	swap->Release();
 	DestroyWindow(hwnd);
+}
+
+DWORD WINAPI install_hooks(LPVOID) {
+	// Pinned: FreeLibrary, also from an older injector, no longer unmaps the code.
+	HMODULE pinned = nullptr;
+	GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, (LPCWSTR)&hook_present, &pinned);
+
+	WNDCLASSEXA wc = { sizeof(wc) };
+	wc.lpfnWndProc = DefWindowProcA;
+	wc.hInstance = g_module;
+	wc.lpszClassName = "gpu_capture_dummy";
+	RegisterClassExA(&wc);
+
+	HMODULE d3d9 = GetModuleHandleW(L"d3d9.dll");
+	if (d3d9) install_d3d9_hooks(d3d9);
+	install_d3d11_hooks();
+	// Some applications load Direct3D 9 only when they open their window.
+	while (!d3d9 && !g_d3d11_tick.load()) {
+		Sleep(250);
+		d3d9 = GetModuleHandleW(L"d3d9.dll");
+		if (d3d9) install_d3d9_hooks(d3d9);
+	}
 	return 0;
 }
 
@@ -650,6 +698,11 @@ void read_config(const char *event) {
 
 } // namespace
 
+#ifdef _M_IX86 // undecorated, so the injector finds the same names as in the 64-bit DLL
+#pragma comment(linker, "/EXPORT:gpu_capture_hook_shutdown=_gpu_capture_hook_shutdown@4")
+#pragma comment(linker, "/EXPORT:gpu_capture_hook_resume=_gpu_capture_hook_resume@4")
+#endif
+
 // Called by the injector in its own remote thread. Releases the sender on the render thread
 // and leaves the hooks as a pass-through. Returns 1 when everything is released.
 extern "C" __declspec(dllexport) DWORD WINAPI gpu_capture_hook_shutdown(LPVOID) {
@@ -662,6 +715,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI gpu_capture_hook_shutdown(LPVOID) 
 		while (g_in_send.exchange(true)) Sleep(1);
 		if (!g_released.load()) {
 			release_sender();
+			g_d3d9.abandon();
 			g_released = true;
 			log_line("Sender released from shutdown thread (no Present seen)");
 		}
@@ -682,6 +736,8 @@ extern "C" __declspec(dllexport) DWORD WINAPI gpu_capture_hook_resume(LPVOID) {
 	read_config("woken up in");
 	g_frames = g_stat_frames = 0;
 	g_send_ms_accum = 0.0;
+	g_d3d9.bridge_failed = false;
+	g_d3d9.failed_before = false;
 	g_release_requested = false;
 	g_released = false;
 	g_in_send = false;
