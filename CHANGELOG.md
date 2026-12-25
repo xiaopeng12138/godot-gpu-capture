@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.0
+
+- Capture Direct3D 9 and 9Ex applications. 9Ex frames stay on the GPU; plain Direct3D 9 devices cannot share textures, so their frames pass through system memory on a worker thread.
+- Capture 32-bit applications, Direct3D 11 and 9, with a second hook DLL (`gpu_capture_hook.windows.x86_32.dll`). `GpuCaptureInjector` picks the right one.
+- Vulkan: the first frame after a capture started or changed size is no longer black.
+- Fix old frames that flickered into a capture after an earlier receiver was killed or crashed.
+- The DLLs no longer contain folder names of the build machine.
+- `tools/test/run_tests.ps1` checks the captured pixels with every renderer.
+
 ## 1.1.4
 
 - `GpuCaptureReceiver.get_frame_rid()`: the texture of the newest frame itself, for native code that needs its handle.
