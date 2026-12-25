@@ -7,6 +7,8 @@
 #include <windows.h>
 #include <tlhelp32.h>
 
+#include <vector>
+
 #include "gpu_capture_protocol.h"
 
 using namespace godot;
@@ -34,7 +36,7 @@ String file_name_of(const String &path) {
 }
 
 // Base address of a module in another process, or nullptr.
-HMODULE remote_module(DWORD pid, const String &module_name, std::wstring *path = nullptr) {
+HMODULE remote_module(DWORD pid, const String &module_name) {
 	// The snapshot fails while the target is loading or unloading modules (ERROR_BAD_LENGTH,
 	// ERROR_PARTIAL_COPY), which is common just after it started: try again for a moment.
 	HANDLE snap = INVALID_HANDLE_VALUE;
@@ -52,7 +54,6 @@ HMODULE remote_module(DWORD pid, const String &module_name, std::wstring *path =
 	for (BOOL ok = Module32FirstW(snap, &me); ok; ok = Module32NextW(snap, &me)) {
 		if (_wcsicmp(me.szModule, want.c_str()) == 0) {
 			found = me.hModule;
-			if (path) *path = me.szExePath;
 			break;
 		}
 	}
@@ -78,15 +79,56 @@ DWORD run_remote(HANDLE proc, LPTHREAD_START_ROUTINE fn, LPVOID arg, DWORD timeo
 	return code;
 }
 
-// Address of an export of a DLL that is loaded in another process, or nullptr. The offset comes
-// from the very file that process loaded, which can be another copy than ours.
-LPTHREAD_START_ROUTINE remote_export(HMODULE remote_base, const std::wstring &path, const char *name) {
-	HMODULE local = LoadLibraryExW(path.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
-	if (!local) return nullptr;
-	FARPROC fn = GetProcAddress(local, name);
-	uintptr_t rva = fn ? (uintptr_t)fn - (uintptr_t)local : 0;
-	FreeLibrary(local);
-	return rva ? (LPTHREAD_START_ROUTINE)((uintptr_t)remote_base + rva) : nullptr;
+bool is_32_bit(HANDLE proc) {
+	BOOL wow = FALSE;
+	return IsWow64Process(proc, &wow) && wow;
+}
+
+bool is_32_bit(DWORD pid) {
+	HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+	if (!proc) return false;
+	bool result = is_32_bit(proc);
+	CloseHandle(proc);
+	return result;
+}
+
+// A 32-bit target needs the 32-bit hook, which lies next to the 64-bit one.
+String hook_for(bool target_is_32_bit, const String &path) {
+	return target_is_32_bit ? path.replace("x86_64", "x86_32") : path;
+}
+
+template <typename T>
+bool read_remote(HANDLE proc, uintptr_t address, T *out, size_t count = 1) {
+	SIZE_T got = 0;
+	return ReadProcessMemory(proc, (LPCVOID)address, out, sizeof(T) * count, &got) && got == sizeof(T) * count;
+}
+
+// Address of an export of a DLL that is loaded in another process, or nullptr. Read from that
+// process, because it can have loaded another copy than ours, or a 32-bit one.
+LPTHREAD_START_ROUTINE remote_export(HANDLE proc, HMODULE remote_base, const char *name) {
+	uintptr_t base = (uintptr_t)remote_base;
+	IMAGE_DOS_HEADER dos;
+	IMAGE_NT_HEADERS64 nt;
+	if (!read_remote(proc, base, &dos) || dos.e_magic != IMAGE_DOS_SIGNATURE) return nullptr;
+	if (!read_remote(proc, base + dos.e_lfanew, &nt) || nt.Signature != IMAGE_NT_SIGNATURE) return nullptr;
+	const IMAGE_DATA_DIRECTORY dir = nt.OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC
+			? ((const IMAGE_NT_HEADERS32 &)nt).OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT]
+			: nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+	IMAGE_EXPORT_DIRECTORY ex;
+	if (!dir.VirtualAddress || !read_remote(proc, base + dir.VirtualAddress, &ex)) return nullptr;
+	std::vector<DWORD> names(ex.NumberOfNames), functions(ex.NumberOfFunctions);
+	std::vector<WORD> ordinals(ex.NumberOfNames);
+	if (names.empty() || !read_remote(proc, base + ex.AddressOfNames, names.data(), names.size()) ||
+			!read_remote(proc, base + ex.AddressOfNameOrdinals, ordinals.data(), ordinals.size()) ||
+			!read_remote(proc, base + ex.AddressOfFunctions, functions.data(), functions.size())) {
+		return nullptr;
+	}
+	std::vector<char> found(strlen(name) + 1);
+	for (size_t i = 0; i < names.size(); i++) {
+		if (!read_remote(proc, base + names[i], found.data(), found.size()) || memcmp(found.data(), name, found.size()) != 0) continue;
+		return ordinals[i] < functions.size() ? (LPTHREAD_START_ROUTINE)(base + functions[ordinals[i]]) : nullptr;
+	}
+	return nullptr;
 }
 
 } // namespace
@@ -179,41 +221,36 @@ double GpuCaptureInjector::get_process_age(int64_t p_pid) {
 }
 
 bool GpuCaptureInjector::is_module_loaded(int64_t p_pid, const String &p_module_name) {
-	return remote_module((DWORD)p_pid, p_module_name) != nullptr;
+	return remote_module((DWORD)p_pid, hook_for(is_32_bit((DWORD)p_pid), p_module_name)) != nullptr;
 }
 
 bool GpuCaptureInjector::inject(int64_t p_pid, const String &p_dll_path, const String &p_sender_name, const String &p_log_path, int p_transport, int p_fps_limit) {
 	set_error("");
 	DWORD pid = (DWORD)p_pid;
-	std::wstring dll = to_w(p_dll_path.replace("/", "\\"));
-	if (GetFileAttributesW(dll.c_str()) == INVALID_FILE_ATTRIBUTES) {
-		set_error("DLL not found: " + p_dll_path);
-		return false;
-	}
-	std::wstring loaded_path;
-	HMODULE loaded = remote_module(pid, file_name_of(p_dll_path), &loaded_path);
-	LPTHREAD_START_ROUTINE resume = nullptr;
-	if (loaded) {
-		resume = remote_export(loaded, loaded_path, "gpu_capture_hook_resume");
-		if (!resume) {
-			// Loaded by version 1.1.1 or older, which cannot be woken up.
-			set_error("already loaded");
-			return true;
-		}
-	}
-
 	HANDLE proc = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION |
 					PROCESS_VM_WRITE | PROCESS_VM_READ, FALSE, pid);
 	if (!proc) {
 		set_error(win_error("OpenProcess"));
 		return false;
 	}
-	BOOL wow = FALSE;
-	IsWow64Process(proc, &wow);
-	if (wow) {
+	bool target_is_32_bit = is_32_bit(proc);
+	String dll_path = hook_for(target_is_32_bit, p_dll_path);
+	std::wstring dll = to_w(dll_path.replace("/", "\\"));
+	if (GetFileAttributesW(dll.c_str()) == INVALID_FILE_ATTRIBUTES) {
 		CloseHandle(proc);
-		set_error("target is a 32-bit process; gpu_capture_hook.dll is 64-bit");
+		set_error("DLL not found: " + dll_path);
 		return false;
+	}
+	HMODULE loaded = remote_module(pid, file_name_of(dll_path));
+	LPTHREAD_START_ROUTINE resume = nullptr;
+	if (loaded) {
+		resume = remote_export(proc, loaded, "gpu_capture_hook_resume");
+		if (!resume) {
+			// Loaded by version 1.1.1 or older, which cannot be woken up.
+			CloseHandle(proc);
+			set_error("already loaded");
+			return true;
+		}
 	}
 
 	// Config the DLL reads while it loads or wakes up. Kept alive until then.
@@ -251,10 +288,12 @@ bool GpuCaptureInjector::inject(int64_t p_pid, const String &p_dll_path, const S
 	} else if (!WriteProcessMemory(proc, remote_str, dll.c_str(), bytes, nullptr)) {
 		set_error(win_error("WriteProcessMemory"));
 	} else {
-		// kernel32 is mapped at the same address in every process of a boot session.
-		auto load = (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
-		String err;
-		DWORD code = run_remote(proc, load, remote_str, 15000, err);
+		// kernel32 is mapped at the same address in every 64-bit process of a boot session.
+		auto load = target_is_32_bit
+				? remote_export(proc, remote_module(pid, "kernel32.dll"), "LoadLibraryW")
+				: (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
+		String err = "LoadLibraryW not found in the target";
+		DWORD code = load ? run_remote(proc, load, remote_str, 15000, err) : ~0u;
 		if (code == ~0u) {
 			set_error(err);
 		} else if (code == 0) {
@@ -274,21 +313,21 @@ bool GpuCaptureInjector::inject(int64_t p_pid, const String &p_dll_path, const S
 bool GpuCaptureInjector::eject(int64_t p_pid, const String &p_dll_path) {
 	set_error("");
 	DWORD pid = (DWORD)p_pid;
-	std::wstring loaded_path;
-	HMODULE loaded = remote_module(pid, file_name_of(p_dll_path), &loaded_path);
+	HMODULE loaded = remote_module(pid, file_name_of(hook_for(is_32_bit(pid), p_dll_path)));
 	if (!loaded) {
 		set_error("not loaded");
 		return true;
-	}
-	LPTHREAD_START_ROUTINE shutdown = remote_export(loaded, loaded_path, "gpu_capture_hook_shutdown");
-	if (!shutdown) {
-		set_error("gpu_capture_hook_shutdown export not found");
-		return false;
 	}
 	HANDLE proc = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION |
 					PROCESS_VM_WRITE | PROCESS_VM_READ, FALSE, pid);
 	if (!proc) {
 		set_error(win_error("OpenProcess"));
+		return false;
+	}
+	LPTHREAD_START_ROUTINE shutdown = remote_export(proc, loaded, "gpu_capture_hook_shutdown");
+	if (!shutdown) {
+		CloseHandle(proc);
+		set_error("gpu_capture_hook_shutdown export not found");
 		return false;
 	}
 	// The DLL stays loaded on purpose: another hook in the target may still call into it.

@@ -17,6 +17,7 @@
 //  * Vulkan receiver: VkImage import where the driver allows it, CPU-side fence checks.
 
 #include <windows.h>
+#include <cstddef>
 #include <cstdint>
 
 namespace gpucap {
@@ -51,6 +52,9 @@ struct Header {
 	volatile LONG reader_cpu_sync; // receiver checks the write fence on the CPU: sender flushes the signal at once
 };
 
+// The hook can be 32-bit while the receiver is 64-bit.
+static_assert(sizeof(Header) == 264 && offsetof(Header, slot_handle) == 40, "the layout must not depend on the pointer size");
+
 inline void header_name(wchar_t *out, size_t n, const char *sender) {
 	swprintf_s(out, n, L"Local\\GpuCapture1_%hs", sender);
 }
@@ -67,5 +71,6 @@ struct HookConfig {
 	unsigned int transport; // kTransport* bit flags; 0 = default (shared textures)
 	unsigned int fps_limit; // cap the target's frame rate while hooked; 0 = no cap
 };
+static_assert(sizeof(HookConfig) == 788, "the layout must not depend on the pointer size");
 
 } // namespace gpucap
