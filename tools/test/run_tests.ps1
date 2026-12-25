@@ -72,9 +72,10 @@ if ($Fullscreen) {
     $cases += @{ name = "fullscreen_plain"; app = "d3d9"; args = "--fps=60 --size=1920x1080 --fullscreen-every=3";      on = @("gl"); seconds = 10 }
 }
 
-$failed = 0
+$failed = $ran = 0
 foreach ($case in $cases | Where-Object { $_.name -like $Filter }) {
     foreach ($renderer in $case.on | Where-Object { $_ -in $Renderers }) {
+        $ran++
         $id = "$($case.name)_$renderer"
         $seconds = if ($case.seconds) { $case.seconds } else { 6 }
         $files = @{ result = "$Out/$id.json"; hook = "$Out/$id.hook.log"; app = "$Out/$id.app.txt"; godot = "$Out/$id.godot.log" }
@@ -122,5 +123,6 @@ foreach ($case in $cases | Where-Object { $_.name -like $Filter }) {
         if ($unhealthy) { "       $unhealthy" }
     }
 }
+if (-not $ran) { "no case matches"; exit 1 }
 if ($failed) { "$failed failed"; exit 1 }
 "all passed"
